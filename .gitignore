@@ -1,0 +1,17 @@
+
+venv/
+
+__pycache__/
+
+*.pyc
+
+.env
+
+data/cedulas.db
+
+data/screenshots/
+
+data/exports/
+
+data/uploads/
+

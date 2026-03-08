@@ -3,10 +3,17 @@ Orquestador de procesamiento de cédulas.
 
 Responsabilidades:
 - Gestionar la cola de records pendientes
-- Coordinar múltiples BrowserSessions (uno por operador)
-- Manejar reintentos con backoff
+- Coordinar múltiples DirectAPIClient (uno por operador)
+- Manejar reintentos con backoff exponencial
 - Emitir eventos de estado a la UI (vía callback)
 - Recuperarse ante caídas (reanudar desde el último estado en DB)
+
+ESTRATEGIA PRINCIPAL: API directa sin browser
+    DirectAPIClient llama la API REST directamente con aiohttp + CapMonster.
+    No requiere Chrome, no hay banner de automatización, no hay bloqueos.
+
+    Si los headers expiran (API devuelve 401/403), el sistema pausa y emite
+    un evento 'headers_expired' para que el operador renueve con capturar_headers.py.
 
 El procesador es stateless respecto a la DB: todo se persiste inmediatamente.
 Si el proceso cae, al reanudarlo sigue desde los records con status != 'done'.
@@ -14,17 +21,18 @@ Si el proceso cae, al reanudarlo sigue desde los records con status != 'done'.
 from __future__ import annotations
 
 import asyncio
+import json as _json
 import logging
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from app.automation.browser_engine import BrowserSession, QueryExecutionResult
+from app.automation.api_client import DirectAPIClient
 from app.business.extractor import extract_from_api_json
 from app.config import get_config
 from app.persistence.dao import JobDAO, RecordDAO
-from app.persistence.models import Job, JobStatus, Record, RecordStatus
+from app.persistence.models import JobStatus, Record, RecordStatus
 
 logger = logging.getLogger(__name__)
 config = get_config()
@@ -33,11 +41,27 @@ config = get_config()
 EventCallback = Callable[[dict], None]
 
 
+class QueryExecutionResult:
+    """Resultado de ejecutar una consulta (compatible con browser_engine)."""
+    def __init__(
+        self,
+        success: bool,
+        api_json: Optional[dict] = None,
+        error_message: Optional[str] = None,
+        timed_out: bool = False,
+        screenshot_path: Optional[Path] = None,
+    ) -> None:
+        self.success = success
+        self.api_json = api_json
+        self.error_message = error_message
+        self.timed_out = timed_out
+        self.screenshot_path = screenshot_path
+
+
 class ProcessorSession:
     """
     Sesión de procesamiento para un operador específico.
-    Maneja el ciclo de vida de una BrowserSession y procesa
-    records de la cola de forma secuencial.
+    Usa DirectAPIClient para llamar la API sin browser.
     """
 
     def __init__(
@@ -45,7 +69,7 @@ class ProcessorSession:
         operator_id: str,
         job_id: str,
         job_dao: JobDAO,
-        record_dao,  # RecordDAO or _LockedRecordDAO
+        record_dao,
         emit_event: EventCallback,
     ) -> None:
         self.operator_id = operator_id
@@ -53,43 +77,54 @@ class ProcessorSession:
         self._job_dao = job_dao
         self._record_dao = record_dao
         self._emit = emit_event
-        self._browser = BrowserSession(operator_id)
+        self._api_client = DirectAPIClient()
         self._active = False
         self._paused = False
+        self._headers_expired = False
         self._current_record_id: Optional[str] = None
-        # Lock para serializar escrituras en DB desde esta sesión
         self._db_lock = asyncio.Lock()
 
     async def start(self) -> None:
-        """Inicia el browser y comienza a procesar la cola."""
-        logger.info("[Op:%s] Iniciando sesión de procesamiento.", self.operator_id)
+        """Inicia el cliente API y comienza a procesar la cola."""
+        logger.info("[Op:%s] Iniciando sesión de procesamiento (API directa).", self.operator_id)
         self._active = True
-        await self._browser.start()
-        await self._browser.navigate_to_query_page()
+        await self._api_client.start()
+
+        if not self._api_client.headers_loaded:
+            logger.warning(
+                "[Op:%s] Sin headers capturados — usando headers genéricos. "
+                "Si la API rechaza las consultas, corre capturar_headers.py.",
+                self.operator_id,
+            )
+
         await self._process_loop()
 
     async def pause(self) -> None:
-        """Pausa el procesamiento después del record actual."""
         logger.info("[Op:%s] Pausa solicitada.", self.operator_id)
         self._paused = True
 
     async def resume(self) -> None:
-        """Reanuda el procesamiento."""
         logger.info("[Op:%s] Reanudación solicitada.", self.operator_id)
         self._paused = False
+        self._headers_expired = False
         if not self._active:
             self._active = True
             await self._process_loop()
 
     async def stop(self) -> None:
-        """Detiene el procesamiento y cierra el browser."""
         logger.info("[Op:%s] Detención solicitada.", self.operator_id)
         self._active = False
-        await self._browser.stop()
+        await self._api_client.stop()
 
     def signal_captcha_resolved(self) -> None:
-        """El operador dice que resolvió el CAPTCHA."""
-        self._browser.signal_captcha_resolved()
+        """Compatibilidad — no aplica en modo API directa."""
+        logger.info("[Op:%s] signal_captcha_resolved (no-op en modo API directa).", self.operator_id)
+
+    def signal_headers_renewed(self) -> None:
+        """El operador renovó los headers. Recargar y reanudar."""
+        self._api_client._load_captured_headers()
+        self._headers_expired = False
+        logger.info("[Op:%s] Headers renovados. Reanudando procesamiento.", self.operator_id)
 
     async def _process_loop(self) -> None:
         """Loop principal: toma records pendientes y los procesa uno a uno."""
@@ -98,7 +133,16 @@ class ProcessorSession:
                 await asyncio.sleep(1)
                 continue
 
-            record = self._record_dao.get_next_pending(self.job_id)
+            if self._headers_expired:
+                # Esperar a que el operador renueve los headers
+                await asyncio.sleep(5)
+                continue
+
+            if hasattr(self._record_dao, "get_next_pending_async"):
+                record = await self._record_dao.get_next_pending_async(self.job_id)
+            else:
+                record = self._record_dao.get_next_pending(self.job_id)
+
             if not record:
                 logger.info(
                     "[Op:%s] No hay más records pendientes. Finalizando.",
@@ -109,13 +153,13 @@ class ProcessorSession:
 
             await self._process_record(record)
 
-            # Pequeña pausa entre consultas para no saturar el servidor
+            # Pausa entre consultas para no saturar la API
             await asyncio.sleep(1.5)
 
         self._active = False
 
     async def _process_record(self, record: Record) -> None:
-        """Procesa un único record con manejo de reintentos."""
+        """Procesa un único record con reintentos."""
         self._current_record_id = record.id
         attempt = record.attempt + 1
 
@@ -124,7 +168,6 @@ class ProcessorSession:
             self.operator_id, record.cedula, attempt, config.MAX_RETRIES,
         )
 
-        # Marcar como en proceso
         async with self._db_lock:
             self._record_dao.update_result(record.id, {
                 "status": RecordStatus.PROCESSING.value,
@@ -138,36 +181,50 @@ class ProcessorSession:
             "attempt": attempt,
         })
 
-        # Callback para cuando aparece el CAPTCHA
-        async def on_captcha_ready():
-            async with self._db_lock:
-                self._record_dao.update_status(record.id, RecordStatus.CAPTCHA_PENDING)
-            self._emit({
-                "event": "captcha_required",
-                "record_id": record.id,
-                "operator_id": self.operator_id,
-                "cedula": record.cedula,
-            })
+        # Llamar la API directamente
+        exec_result = await self._run_api_query(record.cedula)
 
-        # Ejecutar consulta en el browser
-        exec_result: QueryExecutionResult = await self._browser.run_query(
-            cedula=record.cedula,
-            record_id=record.id,
-            screenshots_dir=config.SCREENSHOTS_DIR,
-            on_captcha_ready=on_captcha_ready,
-        )
-
-        # Procesar resultado
         if exec_result.success and exec_result.api_json:
             await self._handle_success(record, exec_result, attempt)
         else:
-            await self._handle_failure(record, exec_result, attempt)
+            # Detectar si los headers expiraron
+            if exec_result.api_json and exec_result.api_json.get("_error_status") in (401, 403):
+                self._headers_expired = True
+                self._emit({
+                    "event": "headers_expired",
+                    "operator_id": self.operator_id,
+                    "message": (
+                        "Los headers de sesión expiraron. "
+                        "Corre capturar_headers.py y luego reanuda."
+                    ),
+                })
+                # Devolver el record a pending para reprocesarlo tras renovar
+                async with self._db_lock:
+                    self._record_dao.update_result(record.id, {
+                        "status": RecordStatus.RETRY.value,
+                        "attempt": attempt,
+                        "mensaje_error": "Headers expirados — pendiente de renovación",
+                    })
+            else:
+                await self._handle_failure(record, exec_result, attempt)
 
         self._current_record_id = None
 
-        # Preparar browser para siguiente consulta
-        if self._active and not self._paused:
-            await self._browser.reset_for_next_query()
+    async def _run_api_query(self, cedula: str) -> QueryExecutionResult:
+        """Ejecuta una consulta a la API REST y devuelve el resultado."""
+        try:
+            api_json = await self._api_client.query_cedula(cedula)
+            # Si la API responde con _error_status, es un fallo controlado
+            if "_error_status" in api_json:
+                return QueryExecutionResult(
+                    success=False,
+                    api_json=api_json,
+                    error_message=api_json.get("_error", f"API error {api_json['_error_status']}"),
+                )
+            return QueryExecutionResult(success=True, api_json=api_json)
+        except Exception as exc:
+            logger.exception("[Op:%s] Error inesperado consultando cédula %s", self.operator_id, cedula)
+            return QueryExecutionResult(success=False, error_message=str(exc))
 
     async def _handle_success(
         self,
@@ -175,19 +232,10 @@ class ProcessorSession:
         exec_result: QueryExecutionResult,
         attempt: int,
     ) -> None:
-        """Procesa un resultado exitoso: extrae datos del JSON de la API y persiste."""
-        import json as _json
+        """Extrae datos del JSON y persiste el resultado exitoso."""
         api_json: dict = exec_result.api_json or {}
         extracted = extract_from_api_json(api_json)
-
-        # Guardar JSON raw en BD para debug / auditoría
         raw_str = _json.dumps(api_json, ensure_ascii=False)[:50000]
-
-        screenshot_rel = (
-            str(exec_result.screenshot_path.relative_to(config.ROOT_DIR))
-            if exec_result.screenshot_path
-            else None
-        )
 
         updates = {
             "status": RecordStatus.DONE.value,
@@ -202,7 +250,7 @@ class ProcessorSession:
             "codigo_localidad": extracted.get("codigo_localidad"),
             "direccion": extracted.get("direccion"),
             "result_raw": raw_str,
-            "screenshot_path": screenshot_rel,
+            "screenshot_path": None,
             "consulted_at": datetime.utcnow().isoformat(),
             "mensaje_error": (
                 extracted.get("extraction_notes")
@@ -212,7 +260,6 @@ class ProcessorSession:
         }
 
         if extracted.get("no_result"):
-            updates["status"] = RecordStatus.DONE.value
             updates["mensaje_error"] = "Cédula no encontrada en el sistema electoral"
 
         async with self._db_lock:
@@ -238,19 +285,13 @@ class ProcessorSession:
         exec_result: QueryExecutionResult,
         attempt: int,
     ) -> None:
-        """Maneja un fallo: reintento si quedan intentos, error definitivo si no."""
+        """Reintento o error definitivo."""
         error_msg = exec_result.error_message or "Error desconocido"
-
-        screenshot_rel = (
-            str(exec_result.screenshot_path.relative_to(config.ROOT_DIR))
-            if exec_result.screenshot_path
-            else None
-        )
 
         if attempt < config.MAX_RETRIES and not exec_result.timed_out:
             new_status = RecordStatus.RETRY
             logger.warning(
-                "[Op:%s] Cédula %s falló (intento %d). Marcando para retry. Error: %s",
+                "[Op:%s] Cédula %s falló (intento %d). Reintentando. Error: %s",
                 self.operator_id, record.cedula, attempt, error_msg,
             )
         else:
@@ -265,7 +306,6 @@ class ProcessorSession:
                 "status": new_status.value,
                 "attempt": attempt,
                 "mensaje_error": error_msg,
-                "screenshot_path": screenshot_rel,
             })
             if new_status == RecordStatus.ERROR:
                 self._job_dao.increment_processed(self.job_id)
@@ -278,12 +318,10 @@ class ProcessorSession:
             "error": error_msg,
         })
 
-        # Backoff antes del siguiente intento si va a reintentar
         if new_status == RecordStatus.RETRY:
             await asyncio.sleep(config.RETRY_DELAY_SECONDS)
 
     async def _finalize_job_if_complete(self) -> None:
-        """Marca el job como completado si todos los records están procesados."""
         counts = self._record_dao.count_by_status(self.job_id)
         pending = counts.get("pending", 0) + counts.get("retry", 0) + counts.get("processing", 0)
 
@@ -310,11 +348,9 @@ class ProcessorManager:
         self._record_dao = RecordDAO(db_path)
         self._sessions: dict[str, ProcessorSession] = {}
         self._event_callbacks: list[EventCallback] = []
-        # Lock para evitar que dos operadores tomen el mismo record
         self._queue_lock = asyncio.Lock()
 
     def register_event_callback(self, callback: EventCallback) -> None:
-        """Registra un callback que recibe todos los eventos de estado."""
         self._event_callbacks.append(callback)
 
     def _emit(self, event: dict) -> None:
@@ -329,26 +365,18 @@ class ProcessorManager:
         job_id: str,
         operator_id: Optional[str] = None,
     ) -> str:
-        """
-        Inicia una sesión de procesamiento para un operador.
-        Retorna el operator_id asignado.
-        """
         op_id = operator_id or str(uuid.uuid4())[:8]
 
         if op_id in self._sessions and self._sessions[op_id]._active:
             raise ValueError(f"El operador {op_id} ya tiene una sesión activa.")
 
-        # Asegurarse que el job existe
         job = self._job_dao.get_by_id(job_id)
         if not job:
             raise ValueError(f"Job {job_id} no encontrado.")
 
-        # Cambiar el job a 'running' si no lo está
         if job.status not in (JobStatus.RUNNING, JobStatus.PAUSED):
             self._job_dao.update_status(job_id, JobStatus.RUNNING)
 
-        # Monkey-patch RecordDAO para usar el lock compartido de la cola
-        # (evitar que dos operadores tomen el mismo pending record)
         record_dao_safe = _LockedRecordDAO(self._record_dao, self._queue_lock)
 
         session = ProcessorSession(
@@ -360,31 +388,28 @@ class ProcessorManager:
         )
         self._sessions[op_id] = session
 
-        # Iniciar en background task (no bloquear la llamada)
         asyncio.create_task(session.start(), name=f"session_{op_id}")
         logger.info("Sesión iniciada para operador %s en job %s", op_id, job_id)
-
         return op_id
 
     async def pause_session(self, operator_id: str) -> None:
-        session = self._get_session(operator_id)
-        await session.pause()
+        await self._get_session(operator_id).pause()
 
     async def resume_session(self, operator_id: str) -> None:
-        session = self._get_session(operator_id)
-        await session.resume()
+        await self._get_session(operator_id).resume()
 
     async def stop_session(self, operator_id: str) -> None:
-        session = self._get_session(operator_id)
-        await session.stop()
+        await self._get_session(operator_id).stop()
         del self._sessions[operator_id]
 
     def signal_captcha_resolved(self, operator_id: str) -> None:
-        session = self._get_session(operator_id)
-        session.signal_captcha_resolved()
+        self._get_session(operator_id).signal_captcha_resolved()
+
+    def signal_headers_renewed(self, operator_id: str) -> None:
+        """Notifica que el operador renovó los headers capturados."""
+        self._get_session(operator_id).signal_headers_renewed()
 
     async def retry_errors(self, job_id: str) -> int:
-        """Marca todos los records con error como retry."""
         count = self._record_dao.mark_errors_as_retry(job_id)
         return count
 
@@ -395,6 +420,7 @@ class ProcessorManager:
                 "job_id": s.job_id,
                 "active": s._active,
                 "paused": s._paused,
+                "headers_expired": s._headers_expired,
                 "current_record_id": s._current_record_id,
             }
             for op_id, s in self._sessions.items()
@@ -420,7 +446,6 @@ class _LockedRecordDAO:
         async with self._lock:
             record = self._dao.get_next_pending(job_id)
             if record:
-                # Marcar inmediatamente como 'processing' dentro del lock
                 self._dao.update_status(record.id, RecordStatus.PROCESSING)
             return record
 

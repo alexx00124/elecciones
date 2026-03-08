@@ -1,0 +1,22 @@
+{
+  "request": {
+    "url": "https://apiweb-eleccionescolombia.infovotantes.com/api/v1/citizen/get-information",
+    "method": "POST",
+    "headers": {
+      "accept": "application/json, text/plain, */*",
+      "accept-language": "es-419,es;q=0.5",
+      "content-type": "application/json",
+      "origin": "https://eleccionescolombia.registraduria.gov.co",
+      "priority": "u=1, i",
+      "sec-ch-ua": "\"Not:A-Brand\";v=\"99\", \"Brave\";v=\"145\", \"Chromium\";v=\"145\"",
+      "sec-ch-ua-mobile": "?0",
+      "sec-ch-ua-platform": "\"Windows\"",
+      "sec-fetch-dest": "empty",
+      "sec-fetch-mode": "cors",
+      "sec-fetch-site": "cross-site",
+      "sec-gpc": "1",
+      "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
+    },
+    "body": "{\"identification\":\"1033097363\",\"identification_type\":\"CC\",\"election_code\":\"congreso\",\"platform\":\"web\",\"module\":\"polling_place\"}"
+  }
+}

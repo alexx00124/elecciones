@@ -113,10 +113,20 @@ async def stop_session(operator_id: str):
 
 @router.post("/sessions/{operator_id}/captcha-resolved")
 def captcha_resolved(operator_id: str):
-    """El operador indica que resolvió el CAPTCHA."""
+    """El operador indica que resolvió el CAPTCHA (compatibilidad)."""
     try:
         _processor_manager.signal_captcha_resolved(operator_id)
         return {"status": "signal_sent"}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@router.post("/sessions/{operator_id}/headers-renewed")
+def headers_renewed(operator_id: str):
+    """El operador renovó los headers capturados con capturar_headers.py."""
+    try:
+        _processor_manager.signal_headers_renewed(operator_id)
+        return {"status": "headers_reloaded"}
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 

@@ -46,6 +46,15 @@ class Config:
     BROWSER_CHANNEL: str = os.getenv("BROWSER_CHANNEL", "chrome")
     BROWSER_HEADLESS: bool = os.getenv("BROWSER_HEADLESS", "false").lower() == "true"
 
+    # --- CAPTCHA solvers ---
+    # CapMonster Cloud (recomendado — $0.04/1000, 25x más barato que 2captcha)
+    # Obtener en: https://capmonster.cloud
+    CAPMONSTER_API_KEY: str = os.getenv("CAPMONSTER_API_KEY", "")
+
+    # 2captcha (fallback — $0.95/1000)
+    # Obtener en: https://2captcha.com
+    TWOCAPTCHA_API_KEY: str = os.getenv("TWOCAPTCHA_API_KEY", "")
+
     # --- Validación de cédulas ---
     CEDULA_MIN_LENGTH: int = int(os.getenv("CEDULA_MIN_LENGTH", "6"))
     CEDULA_MAX_LENGTH: int = int(os.getenv("CEDULA_MAX_LENGTH", "10"))

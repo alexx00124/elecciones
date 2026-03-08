@@ -5,6 +5,7 @@ python-multipart==0.0.9
 
 # Automatización de browser
 playwright==1.44.0
+playwright-stealth==2.0.2
 
 # Procesamiento de datos
 pandas==2.2.2
@@ -17,6 +18,14 @@ lxml==5.2.2
 
 # Configuración
 python-dotenv==1.0.1
+
+# Resolución automática de reCAPTCHA
+capmonster-python==4.0.0   # Principal: $0.04/1000 — https://capmonster.cloud
+2captcha-python==2.0.3     # Fallback:  $0.95/1000 — https://2captcha.com
+
+# HTTP async directo (API sin browser)
+aiohttp==3.9.5
+websockets==12.0           # Para captura de headers via CDP nativo
 
 # Validación de datos (FastAPI la usa internamente)
 pydantic==2.7.1

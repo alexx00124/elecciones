@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>Cédulas Consultor — Registraduría</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <h1>Cédulas Consultor</h1>
+      <span class="badge" id="ws-status">Desconectado</span>
+    </div>
+  </header>
+
+  <main>
+    <!-- Panel de carga de archivo -->
+    <section class="card" id="upload-section">
+      <h2>1. Cargar archivo de cédulas</h2>
+      <form id="upload-form">
+        <div class="upload-area" id="upload-area">
+          <p>Arrastra aquí tu archivo Excel o CSV</p>
+          <p class="small">o</p>
+          <label class="btn btn-secondary">
+            Seleccionar archivo
+            <input type="file" id="file-input" accept=".xlsx,.xls,.csv" hidden />
+          </label>
+        </div>
+        <div id="upload-feedback" class="hidden"></div>
+        <button type="submit" class="btn btn-primary" id="upload-btn" disabled>
+          Cargar y validar
+        </button>
+      </form>
+    </section>
+
+    <!-- Panel de job actual -->
+    <section class="card hidden" id="job-section">
+      <h2>2. Sesión de procesamiento</h2>
+
+      <div class="job-stats" id="job-stats">
+        <div class="stat-box">
+          <span id="stat-total">0</span>
+          <label>Total</label>
+        </div>
+        <div class="stat-box done">
+          <span id="stat-done">0</span>
+          <label>Consultadas</label>
+        </div>
+        <div class="stat-box error">
+          <span id="stat-error">0</span>
+          <label>Error</label>
+        </div>
+        <div class="stat-box pending">
+          <span id="stat-pending">0</span>
+          <label>Pendientes</label>
+        </div>
+        <div class="stat-box captcha">
+          <span id="stat-captcha">0</span>
+          <label>CAPTCHA</label>
+        </div>
+      </div>
+
+      <div class="progress-bar-container">
+        <div class="progress-bar" id="progress-bar"></div>
+      </div>
+
+      <!-- Operadores -->
+      <div class="operators-panel">
+        <h3>Operadores</h3>
+        <div class="operator-controls">
+          <input type="text" id="operator-id-input" placeholder="ID operador (opcional)" />
+          <button class="btn btn-primary" id="start-btn">Iniciar operador</button>
+        </div>
+        <div id="operators-list" class="operators-list"></div>
+      </div>
+
+      <!-- Alerta de CAPTCHA -->
+      <div class="captcha-alert hidden" id="captcha-alert">
+        <div class="captcha-alert-inner">
+          <h3>⚠ CAPTCHA requerido</h3>
+          <p id="captcha-msg">Un operador necesita resolución de CAPTCHA.</p>
+          <p class="small">Resuelve el CAPTCHA en la ventana del navegador que se abrió.</p>
+          <button class="btn btn-success" id="captcha-done-btn">
+            ✓ CAPTCHA resuelto — continuar
+          </button>
+        </div>
+      </div>
+
+      <!-- Acciones de job -->
+      <div class="job-actions">
+        <button class="btn btn-secondary" id="retry-btn">Reintentar errores</button>
+        <a class="btn btn-secondary" id="export-excel-btn" href="#" target="_blank">
+          Exportar Excel
+        </a>
+        <a class="btn btn-secondary" id="export-csv-btn" href="#" target="_blank">
+          Exportar CSV
+        </a>
+      </div>
+    </section>
+
+    <!-- Cola de procesamiento -->
+    <section class="card hidden" id="queue-section">
+      <h2>3. Cola de procesamiento</h2>
+      <div class="table-toolbar">
+        <select id="filter-status">
+          <option value="">Todos los estados</option>
+          <option value="pending">Pendiente</option>
+          <option value="processing">En proceso</option>
+          <option value="captcha_pending">CAPTCHA pendiente</option>
+          <option value="done">Consultado</option>
+          <option value="error">Error</option>
+          <option value="retry">Reintento</option>
+          <option value="invalid">Inválido</option>
+        </select>
+        <button class="btn btn-secondary btn-sm" id="refresh-table-btn">Actualizar tabla</button>
+      </div>
+      <div class="table-container">
+        <table id="records-table">
+          <thead>
+            <tr>
+              <th>Cédula</th>
+              <th>Estado</th>
+              <th>Puesto de Votación</th>
+              <th>Mesa</th>
+              <th>Zona</th>
+              <th>Departamento</th>
+              <th>Municipio</th>
+              <th>Localidad</th>
+              <th>Dirección</th>
+              <th>Intentos</th>
+              <th>Fecha Consulta</th>
+              <th>Error</th>
+            </tr>
+          </thead>
+          <tbody id="records-tbody"></tbody>
+        </table>
+      </div>
+      <div class="pagination">
+        <button class="btn btn-secondary btn-sm" id="prev-page-btn" disabled>← Anterior</button>
+        <span id="page-info">Página 1</span>
+        <button class="btn btn-secondary btn-sm" id="next-page-btn">Siguiente →</button>
+      </div>
+    </section>
+
+    <!-- Log de eventos -->
+    <section class="card" id="log-section">
+      <h2>Log de eventos</h2>
+      <div id="event-log" class="event-log"></div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
